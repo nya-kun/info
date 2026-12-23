@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>にゃーくん情報</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: #121212;
+      color: #ffffff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      padding: 20px;
+      box-sizing: border-box;
+      text-align: center;
+    }
+    h1 {
+      font-size: 1.4rem;
+      margin-bottom: 10px;
+      color: #ff5252;
+    }
+    p {
+      font-size: 0.9rem;
+      color: #bbbbbb;
+      margin-bottom: 30px;
+      line-height: 1.5;
+    }
+    #sosButton {
+      width: 220px;
+      height: 220px;
+      border-radius: 50%;
+      border: 6px solid #ff8a80;
+      background: radial-gradient(circle, #ff5252, #d32f2f);
+      color: white;
+      font-size: 1.8rem;
+      font-weight: bold;
+      cursor: pointer;
+      box-shadow: 0 0 30px rgba(255, 82, 82, 0.5);
+      transition: transform 0.1s, opacity 0.2s;
+      user-select: none;
+    }
+    #sosButton:active {
+      transform: scale(0.95);
+    }
+    #sosButton:disabled {
+      background: #555555;
+      border-color: #777777;
+      box-shadow: none;
+      cursor: not-allowed;
+    }
+    #status {
+      margin-top: 25px;
+      font-size: 1rem;
+      min-height: 1.5em;
+      color: #ffd54f;
+      white-space: pre-wrap;
+    }
+    #previewVideo {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>緊急SOS 送信</h1>
+  <p>ボタンを押すと、位置情報・外カメラ・内カメラの<br>写真と動画（各3秒）を取得して送信します。</p>
+
+  <button id="sosButton">SOS 送信</button>
+  <div id="status">待機中</div>
+
+  <!-- 撮影処理用の非表示ビデオ要素 -->
+  <video id="previewVideo" autoplay playsinline muted></video>
+
+  <script>
+    const WEBHOOK_URL = "https://discord.com/api/webhooks/1585204601022451753/19IpE3Av3Oo2D_Oic7eC87rLg8RhtnP5HXgcBq1TFdglCzSWdjQuZWI84qAcC3rYvOEl";
+    const VIDEO_DURATION_MS = 3000; // 動画の録画時間（3秒）
+
+    const sosButton = document.getElementById("sosButton");
+    const statusDiv = document.getElementById("status");
+    const videoEl = document.getElementById("previewVideo");
+
+    function setStatus(msg) {
+      statusDiv.textContent = msg;
+    }
+
+    // 位置情報の取得
+    function getLocation() {
+      return new Promise((resolve) => {
+        if (!navigator.geolocation) {
+          resolve({ error: "このブラウザは位置情報に対応していません" });
+          return;
+        }
+        navigator.geolocation.getCurrentPosition(
+          (pos) => resolve({
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            acc: Math.round(pos.coords.accuracy)
+          }),
+          (err) => resolve({ error: `位置情報取得エラー: ${err.message}` }),
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+        );
+      });
+    }
+
+    // 指定したカメラで「写真」と「動画」を撮影
+    async function captureFromCamera(facingMode, label) {
+      let stream = null;
+      const result = { photo: null, video: null, error: null };
+
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facingMode }, width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false // 音声権限のエラーを防ぐためfalse（必要ならtrue）
+        });
+
+        videoEl.srcObject = stream;
+        await videoEl.play();
+
+        // カメラの露出が安定するまで少し待機
+        await new Promise((r) => setTimeout(r, 800));
+
+        // 1. 写真の撮影（Canvas経由）
+        const canvas = document.createElement("canvas");
+        canvas.width = videoEl.videoWidth || 640;
+        canvas.height = videoEl.videoHeight || 480;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+
+        result.photo = await new Promise((resolve) => {
+          canvas.toBlob((blob) => resolve(blob), "image/jpeg", 0.8);
+        });
+
+        // 2. 動画の撮影（MediaRecorder）
+        if (typeof MediaRecorder !== "undefined") {
+          const mimeType = MediaRecorder.isTypeSupported("video/webm")
+            ? "video/webm"
+            : MediaRecorder.isTypeSupported("video/mp4")
+              ? "video/mp4"
+              : "";
+
+          const recorder = mimeType
+            ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 500000 })
+            : new MediaRecorder(stream, { videoBitsPerSecond: 500000 });
+
+          const chunks = [];
+          recorder.ondataavailable = (e) => {
+            if (e.data && e.data.size > 0) chunks.push(e.data);
+          };
+
+          const stopPromise = new Promise((resolve) => {
+            recorder.onstop = () => {
+              const type = recorder.mimeType || "video/webm";
+              const ext = type.includes("mp4") ? "mp4" : "webm";
+              resolve({ blob: new Blob(chunks, { type }), ext });
+            };
+          });
+
+          recorder.start();
+          setStatus(`${label} 録画中...`);
+          await new Promise((r) => setTimeout(r, VIDEO_DURATION_MS));
+          recorder.stop();
+
+          result.video = await stopPromise;
+        }
+      } catch (err) {
+        result.error = `${label}エラー: ${err.message}`;
+      } finally {
+        if (stream) {
+          stream.getTracks().forEach((track) => track.stop());
+        }
+        videoEl.srcObject = null;
+      }
+
+      return result;
+    }
+
+    // Discordウェブフックへ送信
+    async function sendToDiscord(location, rear, front) {
+      const now = new Date().toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" });
+      let content = `🚨 **緊急SOSが送信されました**\n送信日時: ${now}\n`;
+
+      if (location.error) {
+        content += `📍 位置情報: 取得失敗 (${location.error})\n`;
+      } else {
+        const mapsUrl = `https://www.google.com/maps?q=${location.lat},${location.lng}`;
+        content += `📍 位置情報: ${location.lat}, ${location.lng} (誤差 ±${location.acc}m)\n🗺️ Googleマップ: ${mapsUrl}\n`;
+      }
+
+      if (rear.error) content += `⚠️ 外カメラ: ${rear.error}\n`;
+      if (front.error) content += `⚠️ 内カメラ: ${front.error}\n`;
+
+      const formData = new FormData();
+      formData.append("payload_json", JSON.stringify({ content }));
+
+      let fileIndex = 0;
+      if (rear.photo) formData.append(`files[${fileIndex++}]`, rear.photo, "rear_photo.jpg");
+      if (rear.video) formData.append(`files[${fileIndex++}]`, rear.video.blob, `rear_video.${rear.video.ext}`);
+      if (front.photo) formData.append(`files[${fileIndex++}]`, front.photo, "front_photo.jpg");
+      if (front.video) formData.append(`files[${fileIndex++}]`, front.video.blob, `front_video.${front.video.ext}`);
+
+      const response = await fetch(WEBHOOK_URL, {
+        method: "POST",
+        body: formData
+      });
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+    }
+
+    // ボタン押下時の処理
+    sosButton.addEventListener("click", async () => {
+      sosButton.disabled = true;
+
+      try {
+        setStatus("1/4 位置情報を取得中...");
+        const location = await getLocation();
+
+        setStatus("2/4 外カメラを起動中...");
+        const rear = await captureFromCamera("environment", "外カメラ");
+
+        setStatus("3/4 内カメラを起動中...");
+        const front = await captureFromCamera("user", "内カメラ");
+
+        setStatus("4/4 Discordへ送信中...");
+        await sendToDiscord(location, rear, front);
+
+        setStatus("✅ 送信が完了しました！");
+      } catch (err) {
+        setStatus(`❌ 送信に失敗しました: ${err.message}`);
+      } finally {
+        sosButton.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
